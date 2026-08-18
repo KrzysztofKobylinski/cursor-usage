@@ -21,15 +21,27 @@ enum UsagePeriod: String, CaseIterable, Identifiable {
 final class UsageStore: ObservableObject {
     @Published var selectedPeriod: UsagePeriod = .monthly
     @Published private(set) var summary: UsageSummary?
+    @Published private(set) var dailySpendCents: Int?
+    @Published private(set) var weeklySpendCents: Int?
     @Published private(set) var lastUpdated: Date?
     @Published private(set) var isLoading = false
     @Published private(set) var errorMessage: String?
+    @Published private(set) var periodErrorMessage: String?
 
     private var refreshTimer: Timer?
+    private(set) var refreshIntervalSeconds: Int
 
     init() {
+        let saved = UserDefaults.standard.integer(forKey: AppSettings.refreshIntervalSecondsKey)
+        refreshIntervalSeconds = saved > 0 ? saved : AppSettings.defaultRefreshInterval
         startAutoRefresh()
         Task { await refresh() }
+    }
+
+    func setRefreshInterval(_ interval: RefreshInterval) {
+        refreshIntervalSeconds = interval.rawValue
+        UserDefaults.standard.set(interval.rawValue, forKey: AppSettings.refreshIntervalSecondsKey)
+        startAutoRefresh()
     }
 
     func refresh() async {
@@ -44,35 +56,55 @@ final class UsageStore: ObservableObject {
             errorMessage = nil
         } catch {
             errorMessage = error.localizedDescription
+            return
         }
+
+        await refreshPeriodSpend()
     }
 
     func selectPeriod(_ period: UsagePeriod) {
         selectedPeriod = period
     }
 
-    var periodRangeText: String {
-        guard let remaining = totalPercentRemaining else { return billingCycleText }
-        switch selectedPeriod {
-        case .monthly:
-            return billingCycleText
-        case .weekly:
-            if let pacing = weeklyPacingPercent {
-                return "\(Self.formatPercent(remaining)) left · \(Self.formatPercent(pacing)) pacing for next \(min(7, daysRemainingInCycle)) day\(min(7, daysRemainingInCycle) == 1 ? "" : "s")"
-            }
-            return billingCycleText
-        case .daily:
-            if let pacing = dailyPacingPercent {
-                return "\(Self.formatPercent(remaining)) left · \(Self.formatPercent(pacing)) avg per day"
-            }
-            return billingCycleText
+    private func refreshPeriodSpend() async {
+        guard let dailyRange = periodWindow(for: .daily),
+              let weeklyRange = periodWindow(for: .weekly)
+        else {
+            dailySpendCents = nil
+            weeklySpendCents = nil
+            return
+        }
+
+        do {
+            async let daily = CursorAPI.fetchSpendCents(from: dailyRange.start, to: dailyRange.end)
+            async let weekly = CursorAPI.fetchSpendCents(from: weeklyRange.start, to: weeklyRange.end)
+            dailySpendCents = try await daily
+            weeklySpendCents = try await weekly
+            periodErrorMessage = nil
+        } catch {
+            dailySpendCents = nil
+            weeklySpendCents = nil
+            periodErrorMessage = error.localizedDescription
         }
     }
 
     private var calendar: Calendar { .current }
 
+    var menuBarFillFraction: Double {
+        guard let percent = menuBarPercent else { return 0 }
+        return min(max(percent / 100.0, 0), 1)
+    }
+
+    var menuBarShowsError: Bool {
+        errorMessage != nil && summary == nil
+    }
+
     var menuBarPercent: Double? {
-        totalPercentRemaining
+        periodUsedPercent
+    }
+
+    var currentRefreshInterval: RefreshInterval {
+        RefreshInterval(rawValue: refreshIntervalSeconds) ?? .fiveMinutes
     }
 
     var menuBarLabel: String {
@@ -89,80 +121,104 @@ final class UsageStore: ObservableObject {
     }
 
     var statusColor: Color {
-        Self.remainingStatusColor(for: menuBarPercent)
+        Self.statusColor(for: menuBarPercent)
     }
 
-    var remainingMeterTitle: String {
-        switch selectedPeriod {
-        case .monthly: "Monthly remaining"
-        case .weekly: "Weekly remaining"
-        case .daily: "Daily allowance"
-        }
-    }
-
-    var remainingAllowanceDetailText: String? {
-        guard let remaining = totalPercentRemaining else { return nil }
-        let days = daysRemainingInCycle
-        let daysLeft = Double(days)
+    var periodUsedPercent: Double? {
+        guard let budgetCents = periodBudgetCents, budgetCents > 0 else { return nil }
 
         switch selectedPeriod {
         case .monthly:
-            if let credits = remainingCreditsCents, let limit = limitCreditsCents {
-                return "\(Self.formatDollars(cents: credits)) left of \(Self.formatDollars(cents: limit)) · \(days) day\(days == 1 ? "" : "s") left"
-            }
-            return "\(Self.formatPercent(remaining)) of monthly quota left · \(days) day\(days == 1 ? "" : "s") left"
-        case .weekly:
-            let windowDays = min(7.0, daysLeft)
-            let weeklyBudget = remaining * windowDays / daysLeft
-            return "\(Self.formatPercent(remaining)) left total · \(Self.formatPercent(weeklyBudget)) if spread over next \(Int(windowDays)) day\(windowDays == 1 ? "" : "s")"
+            return totalPercentUsed
         case .daily:
-            let dailyBudget = remaining / daysLeft
-            return "\(Self.formatPercent(remaining)) left total · \(Self.formatPercent(dailyBudget)) avg per remaining day"
+            guard let spend = dailySpendCents else { return nil }
+            return Double(spend) / Double(budgetCents) * 100.0
+        case .weekly:
+            guard let spend = weeklySpendCents else { return nil }
+            return Double(spend) / Double(budgetCents) * 100.0
         }
     }
 
-    /// Share of monthly quota still unused, spread evenly across remaining days in the cycle.
-    var dailyPacingPercent: Double? {
-        guard let remaining = totalPercentRemaining else { return nil }
-        return remaining / Double(daysRemainingInCycle)
-    }
+    var periodBudgetCents: Int? {
+        guard let limit = limitCreditsCents else { return nil }
+        let days = totalDaysInCycle
 
-    /// Share of monthly quota still unused, spread evenly across the next week (or days left).
-    var weeklyPacingPercent: Double? {
-        guard let remaining = totalPercentRemaining else { return nil }
-        let daysLeft = Double(daysRemainingInCycle)
-        let windowDays = min(7.0, daysLeft)
-        return remaining * windowDays / daysLeft
-    }
-
-    var totalPercentRemaining: Double? {
-        if let remaining = remainingCreditsCents,
-           let limit = limitCreditsCents,
-           limit > 0
-        {
-            return Double(remaining) / Double(limit) * 100.0
+        switch selectedPeriod {
+        case .monthly:
+            return limit
+        case .daily:
+            return max(limit / days, 1)
+        case .weekly:
+            return max(limit * 7 / days, 1)
         }
-        guard let used = totalPercentUsed else { return nil }
-        return max(100 - used, 0)
     }
 
-    var daysRemainingInCycle: Int {
-        guard let end = billingCycleEndDate else { return 1 }
-        let startOfToday = calendar.startOfDay(for: Date())
-        let startOfEnd = calendar.startOfDay(for: end)
-        guard startOfEnd >= startOfToday else { return 1 }
-        let days = calendar.dateComponents([.day], from: startOfToday, to: startOfEnd).day ?? 0
+    var periodSpendCents: Int? {
+        switch selectedPeriod {
+        case .monthly:
+            return usedCreditsCents
+        case .daily:
+            return dailySpendCents
+        case .weekly:
+            return weeklySpendCents
+        }
+    }
+
+    var periodMeterTitle: String {
+        switch selectedPeriod {
+        case .monthly: "Monthly used"
+        case .weekly: "Weekly used"
+        case .daily: "Daily used"
+        }
+    }
+
+    var periodRangeText: String {
+        switch selectedPeriod {
+        case .monthly:
+            return billingCycleText
+        case .weekly:
+            return "Last 7 days vs even weekly budget"
+        case .daily:
+            return "Today vs even daily budget"
+        }
+    }
+
+    var periodDetailText: String? {
+        guard let spend = periodSpendCents,
+              let budget = periodBudgetCents,
+              let used = periodUsedPercent
+        else { return nil }
+
+        var text = "\(Self.formatDollars(cents: spend)) of \(Self.formatDollars(cents: budget)) budget"
+        if used > 100 {
+            text += " · \(Self.formatPercent(used - 100)) over pace"
+        }
+        return text
+    }
+
+    var totalDaysInCycle: Int {
+        guard let start = billingCycleStartDate, let end = billingCycleEndDate else { return 30 }
+        let startDay = calendar.startOfDay(for: start)
+        let endDay = calendar.startOfDay(for: end)
+        let days = calendar.dateComponents([.day], from: startDay, to: endDay).day ?? 30
         return max(days, 1)
     }
 
-    var autoPercentRemaining: Double? {
-        guard let used = autoPercentUsed else { return nil }
-        return max(100 - used, 0)
-    }
+    func periodWindow(for period: UsagePeriod) -> (start: Date, end: Date)? {
+        let now = Date()
+        guard let cycleStart = billingCycleStartDate else { return nil }
 
-    var apiPercentRemaining: Double? {
-        guard let used = apiPercentUsed else { return nil }
-        return max(100 - used, 0)
+        switch period {
+        case .monthly:
+            guard let end = billingCycleEndDate else { return nil }
+            return (cycleStart, min(now, end))
+        case .weekly:
+            let weekStart = calendar.date(byAdding: .day, value: -6, to: calendar.startOfDay(for: now)) ?? now
+            return (max(weekStart, cycleStart), now)
+        case .daily:
+            let dayStart = calendar.startOfDay(for: now)
+            return (max(dayStart, cycleStart), now)
+        }
     }
 
     var planDisplayName: String {
@@ -194,14 +250,6 @@ final class UsageStore: ObservableObject {
             return summary?.individualUsage?.plan?.limit
         }
         return Int((Double(used) / (percent / 100.0)).rounded())
-    }
-
-    var remainingCreditsCents: Int? {
-        if let remaining = summary?.individualUsage?.plan?.remaining {
-            return remaining
-        }
-        guard let limit = limitCreditsCents, let used = usedCreditsCents else { return nil }
-        return max(limit - used, 0)
     }
 
     var onDemandEnabled: Bool {
@@ -251,15 +299,9 @@ final class UsageStore: ObservableObject {
 
     static func statusColor(for usedPercent: Double?) -> Color {
         guard let usedPercent else { return .secondary }
+        if usedPercent >= 100 { return .red }
         if usedPercent >= 90 { return .red }
         if usedPercent >= 70 { return .yellow }
-        return .green
-    }
-
-    static func remainingStatusColor(for remainingPercent: Double?) -> Color {
-        guard let remainingPercent else { return .secondary }
-        if remainingPercent <= 10 { return .red }
-        if remainingPercent <= 30 { return .yellow }
         return .green
     }
 
@@ -269,7 +311,7 @@ final class UsageStore: ObservableObject {
     }
 
     static func formatPercent(_ value: Double) -> String {
-        if value < 10 {
+        if value < 10 || value > 100 {
             return String(format: "%.1f%%", value)
         }
         return "\(Int(value.rounded()))%"
@@ -277,7 +319,7 @@ final class UsageStore: ObservableObject {
 
     private func startAutoRefresh() {
         refreshTimer?.invalidate()
-        refreshTimer = Timer.scheduledTimer(withTimeInterval: 300, repeats: true) { [weak self] _ in
+        refreshTimer = Timer.scheduledTimer(withTimeInterval: TimeInterval(refreshIntervalSeconds), repeats: true) { [weak self] _ in
             Task { @MainActor in
                 await self?.refresh()
             }

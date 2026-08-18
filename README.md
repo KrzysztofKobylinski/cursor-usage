@@ -8,8 +8,9 @@ No browser tab, no manual cookie paste — Cursor Usage reads your session from 
 
 - **Menu bar percent** — shows `totalPercentUsed` from your current billing cycle
 - **Usage dropdown** — plan name, billing cycle, included/auto/API meters, on-demand spend when enabled
-- **Period picker** — Monthly / Weekly / Daily all show total remaining allowance; weekly and daily add pacing hints in the dropdown
-- **Auto-refresh** — on launch and every 5 minutes
+- **Period picker** — shows % of period budget already used (daily/weekly can exceed 100% if you're ahead of pace; monthly caps at your plan limit)
+- **Auto-refresh** — on launch and every 5 minutes (configurable: 1–30 minutes)
+- **Menu bar style** — percentage text or filled ring icon
 - **Manual refresh** — click Refresh in the dropdown anytime
 
 ## Requirements
