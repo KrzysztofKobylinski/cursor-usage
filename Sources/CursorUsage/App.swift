@@ -149,6 +149,8 @@ private struct MenuContentView: View {
     @ObservedObject var store: UsageStore
     @AppStorage(AppSettings.menuBarDisplayStyleKey) private var displayStyle = MenuBarDisplayStyle.percent.rawValue
     @State private var showSettings = false
+    @State private var launchAtLogin = LaunchAtLogin.isEnabled
+    @State private var launchAtLoginError: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -171,6 +173,9 @@ private struct MenuContentView: View {
         }
         .padding(14)
         .frame(width: 280)
+        .onAppear {
+            launchAtLogin = LaunchAtLogin.isEnabled
+        }
     }
 
     private var settingsSection: some View {
@@ -188,6 +193,28 @@ private struct MenuContentView: View {
             }
 
             if showSettings {
+                Toggle("Open at login", isOn: Binding(
+                    get: { launchAtLogin },
+                    set: { enabled in
+                        do {
+                            try LaunchAtLogin.setEnabled(enabled)
+                            launchAtLogin = LaunchAtLogin.isEnabled
+                            launchAtLoginError = nil
+                        } catch {
+                            launchAtLogin = LaunchAtLogin.isEnabled
+                            launchAtLoginError = error.localizedDescription
+                        }
+                    }
+                ))
+                .font(.caption)
+
+                if let launchAtLoginError {
+                    Text(launchAtLoginError)
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
                 Picker("Menu bar", selection: $displayStyle) {
                     ForEach(MenuBarDisplayStyle.allCases) { style in
                         Text(style.title).tag(style.rawValue)

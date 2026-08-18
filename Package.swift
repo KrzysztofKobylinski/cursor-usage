@@ -8,7 +8,10 @@ let package = Package(
         .executableTarget(
             name: "CursorUsage",
             path: "Sources/CursorUsage",
-            linkerSettings: [.linkedLibrary("sqlite3")]
+            linkerSettings: [
+                .linkedLibrary("sqlite3"),
+                .linkedFramework("ServiceManagement"),
+            ]
         ),
     ]
 )

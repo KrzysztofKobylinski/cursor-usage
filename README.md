@@ -45,6 +45,8 @@ First launch of an unsigned app may require right-click → Open.
 
 The token is read fresh on every refresh and is **never stored** by this app.
 
+Install to `/Applications` for **Open at login** to work reliably.
+
 ## Limitations
 
 - Uses Cursor's **undocumented** dashboard API — may break without notice
